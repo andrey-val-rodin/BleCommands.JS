@@ -5,10 +5,14 @@ import { TokenAggregator } from './token-aggregator.js';
  * firmware based on the Arduino BleCommands library.
  *
  * Emits the following events:
- * - `disconnected` — fired when the device disconnects.
+ * - `disconnected` — fired when the device disconnects. The transport is automatically
+ * disconnected before this event fires; calling disconnect() again is safe but unnecessary.
  * - `messagereceived` - fired when a message is received from the bluetooth device.
  *
- * A single instance represents a single connection. Create a new instance to reconnect.
+ * A single instance represents a single connection. **The transport is
+ * single-use**: once `start()` has been called (successfully or not), the
+ * instance cannot be started again. After a connection failure or a
+ * `disconnect()`, discard the instance and create a new one.
  */
 export class BleTransport extends EventTarget {
     /** @returns {string} UUID of the BleCommands GATT service. */
@@ -20,12 +24,32 @@ export class BleTransport extends EventTarget {
     /** @returns {string} UUID of the characteristic that carries periodic messages. */
     static get LISTENING_CHARACTERISTIC_UUID() { return 'db341fb3-8977-4c2d-ac6c-74540bd8b904'; }
 
-    /** @type {AbortController} Used to remove all event listeners on disconnect. */
-    #controller = new AbortController();
+    /** @type {AbortController|null} Used to remove all event listeners on disconnect. */
+    #controller = null;
+    /** @type {TextEncoder} */
     #encoder = new TextEncoder();
+    /** @type {TextDecoder} Stateless (no stream option): the protocol guarantees
+     *  complete UTF-8 sequences per notification, so a single decoder is safe
+     *  for both characteristics. */
     #decoder = new TextDecoder();
+    /** @type {boolean} True once start() has been called; guards against a second call. */
+    #startAttempted = false;
+    /** @type {boolean} True after a successful start(); never reset. */
+    #isStarted = false;
     /** @type {((reason?: any) => void) | null} Rejects the in-flight command on disconnect. */
     #pendingReject = null;
+    /** @type {(() => void) | null} Releases resources held by the in-flight command. */
+    #pendingCleanup = null;
+
+    /**
+     * Gets a value indicating whether this transport has been successfully
+     * started (i.e., whether {@link start} has completed without throwing).
+     *
+     * Once `true`, this value never changes: the transport cannot be restarted
+     * or reused. To reconnect, create a new {@link BleTransport} instance.
+     * @returns {boolean}
+     */
+    get isStarted() { return this.#isStarted; }
 
     /**
      * @param {BluetoothDevice} device The device obtained from `navigator.bluetooth.requestDevice()`.
@@ -53,27 +77,42 @@ export class BleTransport extends EventTarget {
     /**
      * Connects to the GATT server of the device, resolves characteristics
      * and subscribes to notifications.
+     *
+     * **The transport is single-use.** This method must be called exactly once,
+     * after the transport is created. Calling it again — even after a failed
+     * attempt or after {@link disconnect} — throws an `Error`. If
+     * initialization fails, discard the transport and create a new one; do not
+     * attempt to start it again.
+     *
      * @returns {Promise<void>}
-     * @throws {Error} If the GATT connection fails or the required service/characteristics are missing.
+     * @throws {Error} If `start()` has already been called, if the GATT
+     *   connection fails, or if the required service/characteristics are missing.
      */
     async start() {
+        if (this.#startAttempted) {
+            throw new Error('BleTransport has already been started');
+        }
+
+        this.#startAttempted = true;
         this.#controller = new AbortController();
 
         this.device.addEventListener(
             'gattserverdisconnected',
             () => {
-                this.#rejectCommand();
+                this.disconnect();
                 this.dispatchEvent(new CustomEvent('disconnected'));
             },
             { signal: this.#controller.signal }
         );
 
-        this.server = await this.device.gatt.connect();
-
         try {
+            this.server = await this.device.gatt.connect();
+
             if (!await this.#loadCharacteristicsAsync()) {
                 throw new Error('Unable to load characteristics');
             }
+
+            this.#isStarted = true;
         } catch (err) {
             this.disconnect();
             throw err;
@@ -83,6 +122,8 @@ export class BleTransport extends EventTarget {
     /**
      * Disconnects from the device and removes all internal event listeners.
      * Safe to call multiple times.
+     *
+     * After this call the transport cannot be reused — create a new instance.
      */
     disconnect() {
         this.#controller?.abort();
@@ -111,27 +152,34 @@ export class BleTransport extends EventTarget {
      * can explicitly request a larger MTU.
      *
      * @param {string} command
-     * @param {number} [timeoutMs=1000]
+     * @param {number} [timeoutMs=1000] Response timeout in milliseconds.
+     *   Must be a finite number greater than zero.
      * @returns {Promise<string|null>} The response token, or null on timeout.
-     * @throws {Error} If not connected, if another command is in flight,
-     *   if the write fails (including a GATT error when `command` exceeds
-     *   the platform's maximum write size), or if the device disconnects
-     *   while waiting.
-     */    
+     * @throws {TypeError} If `timeoutMs` is not a finite number greater than zero.
+     * @throws {Error} If not connected (including after a failed `start()`,
+     *   a `disconnect()`, or a spontaneous device disconnect), if another
+     *   command is already pending, or if the command write fails.
+     */
     async sendCommand(command, timeoutMs = 1000) {
+        if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+            throw new TypeError('timeoutMs must be a finite number greater than zero');
+        }
+        if (!this.#isStarted) {
+            throw new Error('BleTransport has not been started');
+        }
         if (!this.commandCharacteristic) {
-            throw new Error('Not connected');
+            throw new Error('BleTransport is disconnected');
         }
         if (this.#pendingReject) {
-            throw new Error('The command is already being sent');
+            throw new Error('A command is already pending');
         }
 
         const aggregator = this.responseCharacteristic.tokenAggregator;
 
         return new Promise((resolve, reject) => {
-            const onResponse = (e) => {
+            const onResponse = (event) => {
                 cleanup();
-                resolve(e.detail);
+                resolve(event.detail);
             };
 
             const timer = setTimeout(() => {
@@ -139,25 +187,36 @@ export class BleTransport extends EventTarget {
                 resolve(null);
             }, timeoutMs);
 
-            // cleanup is idempotent: removeEventListener/clearTimeout/resolve
-            // are no-ops when called again
+            // cleanup is idempotent
             const cleanup = () => {
                 aggregator.removeEventListener('tokenreceived', onResponse);
                 clearTimeout(timer);
                 if (this.#pendingReject === reject) {
                     this.#pendingReject = null;
+                    this.#pendingCleanup = null;
                 }
             };
 
             this.#pendingReject = reject;
-            aggregator.addEventListener('tokenreceived', onResponse);
+            this.#pendingCleanup = cleanup;
 
-            this.commandCharacteristic
-                .writeValueWithoutResponse(this.#encoder.encode(command))
-                .catch((err) => {
-                    cleanup();
-                    reject(err);
-                });
+            aggregator.addEventListener('tokenreceived', onResponse,
+                { signal: this.#controller.signal });
+
+            // Both synchronous throws (e.g. an invalid GATT state reported
+            // synchronously by the browser) and asynchronous rejections must
+            // funnel into the same cleanup path.
+            try {
+                this.commandCharacteristic
+                    .writeValueWithoutResponse(this.#encoder.encode(command))
+                    .catch((err) => {
+                        cleanup();
+                        reject(err);
+                    });
+            } catch (err) {
+                cleanup();
+                reject(err);
+            }
         });
     }
 
@@ -184,9 +243,13 @@ export class BleTransport extends EventTarget {
         this.listeningCharacteristic.tokenAggregator = new TokenAggregator(this.tokenDelimiter);
 
         // Re-dispatch aggregated tokens as transport-level events.
-        this.listeningCharacteristic.tokenAggregator.addEventListener('tokenreceived', (e) => {
-            this.dispatchEvent(new CustomEvent('messagereceived', { detail: { text: e.detail } }));
-        });
+        this.listeningCharacteristic.tokenAggregator.addEventListener(
+            'tokenreceived',
+            (event) => {
+                this.dispatchEvent(new CustomEvent('messagereceived', { detail: { text: event.detail } }));
+            },
+            { signal: this.#controller.signal }
+        );
 
         this.responseCharacteristic.addEventListener(
             'characteristicvaluechanged',
@@ -217,7 +280,10 @@ export class BleTransport extends EventTarget {
     #rejectCommand() {
         if (this.#pendingReject) {
             const rejectCommand = this.#pendingReject;
+            const cleanup = this.#pendingCleanup;
             this.#pendingReject = null;
+            this.#pendingCleanup = null;
+            cleanup?.();
             rejectCommand(new Error('Disconnected'));
         }
     }

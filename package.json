@@ -1,6 +1,6 @@
 {
   "name": "blecommands",
-  "version": "1.0.3",
+  "version": "2.0.0",
   "description": "JavaScript client for the BleCommands text protocol over Web Bluetooth.",
   "keywords": [
     "ble",
@@ -24,6 +24,7 @@
     "index.js",
     "ble-transport.js",
     "token-aggregator.js",
+    "CHANGELOG.md",
     "LICENSE",
     "README.md"
   ],
