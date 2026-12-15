@@ -144,12 +144,10 @@ export class BleTransport extends EventTarget {
      * Sends a command and waits for a response token.
      *
      * **Command size limit:** Web Bluetooth does not expose an API to negotiate
-     * or query the MTU, so the maximum payload of a single GATT write is
-     * determined by the browser and the OS. In practice it is 239 bytes on
-     * both Android and Windows. Commands longer than this limit cause a GATT
-     * error. The BleCommands protocol itself allows commands up to 512 bytes,
-     * but that limit is only reachable from native clients (e.g. .NET) that
-     * can explicitly request a larger MTU.
+     * or query the MTU, so the client cannot influence the negotiated ATT_MTU.
+     * The limit comes from the device firmware: ArduinoBLE caps the negotiated
+     * MTU at 242 bytes, which leaves 239 bytes of payload for a single Write
+     * Without Response (ATT_MTU − 3 bytes of ATT header).
      *
      * @param {string} command
      * @param {number} [timeoutMs=1000] Response timeout in milliseconds.
