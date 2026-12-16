@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.1] - 2026-11-27
+
+### Changed
+
+- Correct JSDoc comments
+
 ## [2.0.0] - 2026-11-27
 
 ### Changed
@@ -74,6 +80,7 @@
 - Initial release
 
 [Unreleased]: https://github.com/andrey-val-rodin/BleCommands.JS/compare/v2.0.0...HEAD
+[2.0.1]: https://github.com/andrey-val-rodin/BleCommands.JS/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/andrey-val-rodin/BleCommands.JS/compare/v1.0.3...v2.0.0
 [1.0.3]: https://github.com/andrey-val-rodin/BleCommands.JS/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/andrey-val-rodin/BleCommands.JS/compare/v1.0.1...v1.0.2
